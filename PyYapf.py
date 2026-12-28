@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Sublime Text 2-3 Plugin to invoke YAPF on a Python file.
+Sublime Text 2, 3 and 4 Plugin to invoke YAPF on a Python file.
 """
 from __future__ import print_function
 try:
@@ -10,6 +10,7 @@ except ImportError:
 
 import fnmatch
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -67,7 +68,8 @@ def save_style_to_tempfile(style):
 
     # dump it to temporary file
     fobj, fname = tempfile.mkstemp()
-    cfg.write(os.fdopen(fobj, "w"))
+    with os.fdopen(fobj, "w") as style_file:
+        cfg.write(style_file)
     return fname
 
 
@@ -104,6 +106,11 @@ def indent_text(text, indent, trailing_nl):
 def parse_error_line(err_lines):
     """Parse YAPF output to determine line on which error occurred."""
     msg = err_lines[-1]
+
+    # yapf: <stdin>:2:3: invalid syntax
+    match = re.match(r'yapf: .*?:(\d+):\d+: ', msg)
+    if match:
+        return int(match.group(1))
 
     # yapf.yapflib.verifier.InternalError:
     #     Missing parentheses in call to 'print' (<string>, line 2)
@@ -165,10 +172,11 @@ class Yapf:
         if custom_style:
             # write style file to temporary file
             self.custom_style_fname = save_style_to_tempfile(custom_style)
-            self.debug(
-                'Using custom style (%s):\n%s', self.custom_style_fname,
-                open(self.custom_style_fname).read().strip()
-            )
+            with open(self.custom_style_fname) as style_file:
+                self.debug(
+                    'Using custom style (%s):\n%s', self.custom_style_fname,
+                    style_file.read().strip()
+                )
 
         # use shlex.split because we should honor embedded quoted arguemnts
         self.popen_args = shlex.split(cmd, posix=False)
@@ -512,7 +520,7 @@ class EventListener(sublime_plugin.EventListener):
                 for pattern in get_setting(view, "onsave_ignore_fn_glob"):
                     if fnmatch.fnmatch(view.file_name(), pattern):
                         print(
-                            'PyYapf: Skipping yapf, matches pattern {}'.
+                            'PyYapf: Skipping yapf, matches pattern {0}'.
                             format(pattern)
                         )
                         return
@@ -523,7 +531,7 @@ class EventListener(sublime_plugin.EventListener):
 def get_setting(view, key, default_value=None):
     """Retrieve a key from the settings file."""
     # 1. check sublime settings (this includes project settings)
-    settings = sublime.active_window().active_view().settings()
+    settings = view.settings()
     config = settings.get(SUBLIME_SETTINGS_KEY)
     if config is not None and key in config:
         return config[key]
