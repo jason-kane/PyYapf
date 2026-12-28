@@ -8,7 +8,10 @@ YAPF is found on the PATH, or through the YAPF environment variable. Keep this
 file valid on Python 2.6 and 3.3, which Sublime Text 2 and 3 use.
 """
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -95,14 +98,20 @@ class View(object):
     def score_selector(self, point, selector):
         return 1
 
-    def run_command(self, name):
-        assert name == 'yapf_document'
-        PyYapf.YapfDocumentCommand(self).run(None)
+    def run_command(self, name, args=None):
+        command = {
+            'yapf_document': PyYapf.YapfDocumentCommand,
+            'yapf_selection': PyYapf.YapfSelectionCommand,
+        }[name]
+        command(self).run(None, **(args or {}))
 
 
 class PluginTest(unittest.TestCase):
     def setUp(self):
         del sublime.errors[:]
+        del sublime.questions[:]
+        sublime.answer = False
+        PyYapf.Installer.declined = False
         sublime.plugin_settings.clear()
         sublime.plugin_settings.update({
             'yapf_command': YAPF,
@@ -111,6 +120,15 @@ class PluginTest(unittest.TestCase):
             'default_encoding': 'UTF-8',
             'config': {'based_on_style': 'pep8'},
         })
+
+    if not hasattr(unittest.TestCase, 'addCleanup'):
+        # Python 2.6
+        def addCleanup(self, function, *args):
+            self.__dict__.setdefault('cleanups', []).append((function, args))
+
+        def tearDown(self):
+            for function, args in reversed(self.__dict__.get('cleanups', [])):
+                function(*args)
 
     def configure(self, **settings):
         sublime.plugin_settings.update(settings)
@@ -148,18 +166,125 @@ class PluginTest(unittest.TestCase):
             self.assertTrue('invalid syntax' in view.status[PyYapf.KEY])
             self.assertEqual(self.highlighted(view), ['if:'])
 
-    def test_missing_yapf(self):
-        self.configure(yapf_command='')
+    def hide_yapf(self):
+        """Pretend that YAPF is not on the PATH."""
         original = PyYapf.which
-        PyYapf.which = lambda name: None
-        try:
-            view = View('a=1\n')
-            view.run_command('yapf_document')
-        finally:
+
+        def restore():
             PyYapf.which = original
+
+        PyYapf.which = lambda name: (
+            None if name.startswith('yapf') else original(name)
+        )
+        self.addCleanup(restore)
+        self.configure(yapf_command='')
+
+    def fake_install(self, result):
+        """Replace the real installation."""
+        original = PyYapf.install_yapf
+
+        def restore():
+            PyYapf.install_yapf = original
+
+        def install(target):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        PyYapf.install_yapf = install
+        self.addCleanup(restore)
+        self.use_data_dir()
+        sublime.answer = True
+
+    def use_data_dir(self):
+        # a space, as in "Application Support" and "Sublime Text"
+        sublime.data_dir = tempfile.mkdtemp(suffix=' data')
+        self.addCleanup(shutil.rmtree, sublime.data_dir)
+
+    def wait(self):
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread():
+                thread.join()
+
+    def test_missing_yapf_declined(self):
+        self.hide_yapf()
+        view = View('a=1\n')
+        view.run_command('yapf_document')
         self.assertEqual(view.text, 'a=1\n')
+        self.assertEqual(len(sublime.questions), 1)
         self.assertEqual(len(sublime.errors), 1)
         self.assertTrue('YAPF not found' in sublime.errors[0])
+
+        # does not ask again
+        view.run_command('yapf_document')
+        self.assertEqual(len(sublime.questions), 1)
+        self.assertEqual(len(sublime.errors), 2)
+
+    def test_missing_yapf_accepted(self):
+        for command in ('yapf_document', 'yapf_selection'):
+            self.hide_yapf()
+            self.fake_install(YAPF)
+            view = View('a=1\n')
+            view.run_command(command)
+            self.wait()
+            self.assertEqual(view.text, 'a = 1\n')
+            self.assertEqual(sublime.errors, [])
+
+    def test_missing_yapf_accepted_while_saving(self):
+        self.hide_yapf()
+        self.fake_install(YAPF)
+        self.configure(on_save=True)
+        view = View('a=1\n')
+        PyYapf.EventListener().on_pre_save(view)
+        self.wait()
+        self.assertEqual(view.text, 'a=1\n')
+        PyYapf.EventListener().on_pre_save(view)
+        self.assertEqual(view.text, 'a = 1\n')
+        self.assertEqual(len(sublime.questions), 1)
+
+    def test_removed_yapf_is_offered_too(self):
+        for use_stdin in (True, False):
+            self.fake_install(YAPF)
+            self.configure(
+                yapf_command=os.path.join(HERE, 'gone', 'yapf'),
+                use_stdin=use_stdin
+            )
+            view = View('a=1\n')
+            view.run_command('yapf_document')
+            self.wait()
+            self.assertEqual(view.text, 'a = 1\n')
+            self.assertEqual(sublime.errors, [])
+
+    def test_project_command_is_not_replaced(self):
+        sublime.answer = True
+        view = View('a=1\n', settings={'PyYapf': {'yapf_command': 'gone'}})
+        view.run_command('yapf_document')
+        self.assertEqual(sublime.questions, [])
+        self.assertEqual(len(sublime.errors), 1)
+
+    def test_failed_install(self):
+        self.hide_yapf()
+        self.fake_install(PyYapf.InstallError('no network'))
+        view = View('a=1\n')
+        view.run_command('yapf_document')
+        self.wait()
+        self.assertEqual(view.text, 'a=1\n')
+        self.assertEqual(len(sublime.errors), 1)
+        self.assertTrue('no network' in sublime.errors[0])
+        self.assertFalse(PyYapf.Installer.running)
+
+    def test_real_install(self):
+        """Needs network access."""
+        self.hide_yapf()
+        self.use_data_dir()
+        sublime.answer = True
+        view = View('a=1\n')
+        view.run_command('yapf_document')
+        self.wait()
+        self.assertEqual(sublime.errors, [])
+        self.assertEqual(view.text, 'a = 1\n')
+        command = sublime.plugin_settings['yapf_command']
+        self.assertTrue(command.startswith(sublime.data_dir))
 
     def test_on_save(self):
         self.configure(on_save=True)
