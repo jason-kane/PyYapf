@@ -32,7 +32,12 @@ class Selection(list):
 
 
 class View(object):
-    def __init__(self, text, selection=None, settings=None, path=None):
+    def __init__(
+        self, text, selection=None, settings=None, path=None,
+        encoding='UTF-8', syntax='source.python'
+    ):
+        self.file_encoding = encoding
+        self.syntax = syntax
         self.path = path or os.path.join(HERE, 'example.py')
         self.text = text
         self.selection = Selection(selection or [sublime.Region(0, 0)])
@@ -41,7 +46,7 @@ class View(object):
         self.status = {}
 
     def encoding(self):
-        return 'UTF-8'
+        return self.file_encoding
 
     def file_name(self):
         return self.path
@@ -56,6 +61,12 @@ class View(object):
         self.text = (
             self.text[:region.begin()] + text + self.text[region.end():]
         )
+        # like Sublime Text, move the selections that come after the change
+        shift = len(text) - (region.end() - region.begin())
+        for other in self.selection:
+            if other.begin() >= region.end():
+                other.a += shift
+                other.b += shift
 
     def sel(self):
         return self.selection
@@ -97,7 +108,7 @@ class View(object):
         pass
 
     def score_selector(self, point, selector):
-        return 1
+        return int(selector == self.syntax)
 
     def run_command(self, name, args=None):
         command = {
@@ -105,6 +116,19 @@ class View(object):
             'yapf_selection': PyYapf.YapfSelectionCommand,
         }[name]
         command(self).run(None, **(args or {}))
+
+
+class Output(object):
+    """Collects what is printed to Sublime Text's console."""
+
+    def __init__(self):
+        self.text = ''
+
+    def write(self, text):
+        self.text += text
+
+    def flush(self):
+        pass
 
 
 class PluginTest(unittest.TestCase):
@@ -226,6 +250,11 @@ class PluginTest(unittest.TestCase):
         )
         self.addCleanup(restore)
         self.configure(yapf_command='')
+
+    def replace(self, owner, name, value):
+        """Replace an attribute for the duration of a test."""
+        self.addCleanup(setattr, owner, name, getattr(owner, name))
+        setattr(owner, name, value)
 
     def fake_install(self, result):
         """Replace the real installation."""
@@ -351,6 +380,187 @@ class PluginTest(unittest.TestCase):
         view = View('a=1\n', settings={'PyYapf': {'on_save': True}})
         PyYapf.EventListener().on_pre_save(view)
         self.assertEqual(view.text, 'a = 1\n')
+
+    def test_on_save_disabled(self):
+        self.configure(on_save=False)
+        view = View('a=1\n')
+        PyYapf.EventListener().on_pre_save(view)
+        self.assertEqual(view.text, 'a=1\n')
+
+    def test_on_save_formats_files_that_match_no_pattern(self):
+        self.configure(on_save=True, onsave_ignore_fn_glob=['*.pyx', '*.pyi'])
+        view = View('a=1\n')
+        PyYapf.EventListener().on_pre_save(view)
+        self.assertEqual(view.text, 'a = 1\n')
+
+    def test_only_enabled_for_python(self):
+        for command in (PyYapf.YapfDocumentCommand, PyYapf.YapfSelectionCommand):
+            self.assertTrue(command(View('')).is_enabled())
+            self.assertFalse(command(View('', syntax='text.html')).is_enabled())
+
+    def test_empty_document(self):
+        for use_stdin in (True, False):
+            self.configure(use_stdin=use_stdin)
+            view = View('')
+            view.run_command('yapf_document')
+            self.assertEqual(view.text, '')
+            self.assertEqual(view.status, {})
+
+    def test_document_keeps_the_cursor(self):
+        view = View('a=1\nb=2\n', [sublime.Region(2, 2)])
+        view.run_command('yapf_document')
+        self.assertEqual([(s.a, s.b) for s in view.sel()], [(2, 2)])
+
+    def test_several_selections(self):
+        # the empty one in the middle is not formatted
+        view = View(
+            'a=1\nb=2\nc=3\n',
+            [sublime.Region(0, 4), sublime.Region(5, 5), sublime.Region(8, 12)]
+        )
+        view.run_command('yapf_selection')
+        self.assertEqual(view.text, 'a = 1\nb=2\nc = 3\n')
+        selected = [view.substr(s) for s in view.sel() if not s.empty()]
+        self.assertEqual(selected, ['a = 1\n', 'c = 3\n'])
+
+    def test_backwards_selection_stays_backwards(self):
+        view = View('a=1\nb=2\n', [sublime.Region(4, 0)])
+        view.run_command('yapf_selection')
+        self.assertEqual(view.text, 'a = 1\nb=2\n')
+        self.assertEqual([(s.a, s.b) for s in view.sel()], [(6, 0)])
+
+    def test_selection_without_trailing_newline(self):
+        view = View('a=1\nb=2\n', [sublime.Region(0, 3)])
+        view.run_command('yapf_selection')
+        self.assertEqual(view.text, 'a = 1\nb=2\n')
+
+    def test_selection_required(self):
+        self.configure(use_entire_file_if_no_selection=False)
+        view = View('a=1\n')
+        view.run_command('yapf_selection')
+        self.assertEqual(view.text, 'a=1\n')
+        self.assertEqual(sublime.errors, ['A selection is required'])
+
+    def test_syntax_error_in_selection(self):
+        text = 'a=1\nb=2\nif:\n  x\n'
+        view = View(text, [sublime.Region(4, len(text))])
+        view.run_command('yapf_selection')
+        self.assertEqual(view.text, text)
+        self.assertEqual(self.highlighted(view), ['if:'])
+        self.assertEqual(
+            [(s.a, s.b) for s in view.sel()], [(4, len(text))]
+        )
+
+    def test_fixing_the_error_clears_the_highlight(self):
+        view = View('if:\n  x\n')
+        view.run_command('yapf_document')
+        self.assertTrue(view.regions and view.status)
+        view.text = 'a=1\n'
+        view.run_command('yapf_document')
+        self.assertEqual((view.regions, view.status), ([], {}))
+
+    def test_popup_errors(self):
+        self.configure(popup_errors=True)
+        view = View('if:\n  x\n')
+        view.run_command('yapf_document')
+        self.assertEqual(len(sublime.errors), 1)
+        self.assertTrue('invalid syntax' in sublime.errors[0])
+
+    def test_error_lines_of_older_yapf(self):
+        for expected, output in (
+            (3, "InternalError: Missing parentheses (<string>, line 2)"),
+            (5, "TokenError: ('EOF in multi-line statement', (5, 0))"),
+            (3, 'File "<unknown>", line 3\n  if:\n    ^\nSyntaxError: invalid'),
+            (None, 'something else'),
+        ):
+            line = PyYapf.parse_error_line(output.split('\n'))
+            self.assertEqual(line, expected, output)
+
+    def test_unknown_encoding_uses_the_default(self):
+        for encoding in ('Undefined', None):
+            view = View(u"x = '\u6211'  \n", encoding=encoding)
+            view.run_command('yapf_document')
+            self.assertEqual(view.text, u"x = '\u6211'\n")
+
+    def test_text_that_does_not_fit_the_encoding(self):
+        text = u"x = '\u6211'  \n"
+        view = View(text, encoding='ascii')
+        view.run_command('yapf_document')
+        self.assertEqual(view.text, text)
+        self.assertTrue('UnicodeEncodeError' in view.status[PyYapf.KEY])
+
+    def test_debug_output(self):
+        self.configure(debug=True)
+        output = Output()
+        self.replace(sys, 'stdout', output)
+        View('a=1\n').run_command('yapf_document')
+        for expected in ("Encoding is 'UTF-8'", 'Using custom style', 'Running'):
+            self.assertTrue(expected in output.text, expected)
+
+    def test_yapf_found_on_path_is_saved(self):
+        self.configure(yapf_command='')
+        self.replace(
+            PyYapf, 'which', lambda name: YAPF if name == 'yapf3' else None
+        )
+        view = View('a=1\n')
+        view.run_command('yapf_document')
+        self.assertEqual(view.text, 'a = 1\n')
+        self.assertEqual(sublime.plugin_settings['yapf_command'], YAPF)
+
+    def test_split_command(self):
+        self.assertEqual(
+            PyYapf.split_command('python3 -m yapf'), ['python3', '-m', 'yapf']
+        )
+        directory = tempfile.mkdtemp(suffix=' space')
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, 'yapf')
+        open(path, 'w').close()
+        self.assertEqual(PyYapf.split_command(path), [path])
+
+    def test_yapf_that_cannot_start(self):
+        # it exists, so installing it is not the answer
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        self.configure(yapf_command='"%s"' % directory)
+        view = View('a=1\n')
+        view.run_command('yapf_document')
+        self.assertEqual(view.text, 'a=1\n')
+        self.assertEqual(len(sublime.errors), 1)
+        self.assertTrue(sublime.errors[0].startswith('OSError'))
+
+    def test_no_second_install_while_installing(self):
+        self.hide_yapf()
+        self.replace(PyYapf.Installer, 'running', True)
+        view = View('a=1\n')
+        view.run_command('yapf_document')
+        self.assertEqual(sublime.questions, [])
+        self.assertEqual(sublime.errors, [])
+
+    def failed_install(self):
+        """Run install_yapf, which must fail, and return the message."""
+        try:
+            PyYapf.install_yapf(os.path.join(HERE, 'unused'))
+        except PyYapf.InstallError as err:
+            return str(err)
+        self.fail('InstallError was not raised')
+
+    def test_install_without_python(self):
+        self.replace(PyYapf, 'which', lambda name: None)
+        self.assertTrue('Python 3 was not found' in self.failed_install())
+
+    def test_install_tries_every_python(self):
+        broken = {'python3': os.path.join(HERE, 'gone'), 'python': sys.executable}
+        self.replace(PyYapf, 'which', broken.get)
+        original = PyYapf.run_installer
+
+        def run(args):
+            if args[0] == sys.executable:
+                args = [sys.executable, '-c', 'import sys; sys.exit("no venv")']
+            original(args)
+
+        self.replace(PyYapf, 'run_installer', run)
+        message = self.failed_install()
+        self.assertTrue(broken['python3'] in message, message)
+        self.assertTrue('no venv' in message, message)
 
 
 if __name__ == '__main__':

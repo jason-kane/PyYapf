@@ -20,5 +20,34 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install yapf
-      - run: python tests/test_pyyapf.py -v
+      - run: pip install yapf coverage
+      - run: coverage run tests/test_pyyapf.py -v
+      - run: coverage report
+
+  legacy:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sublime: Sublime Text 2
+            python: python-2.6.9-0
+            sha256: 53e99e9e249abf62706c9e4a932d509297b093247b7245ed46de0c8fb663e4a7
+          - sublime: Sublime Text 3
+            python: python-3.3.5-0
+            sha256: ef8b72beb46a0a40cdb6dab318a6189f33970ccdb7826cfdc09c5a92d821550b
+    name: legacy (${{ matrix.sublime }}, ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v7
+      # setup-python does not offer versions this old
+      - name: Install old Python
+        run: |
+          curl -sSfL --retry 3 -o python.tar.bz2 "https://repo.anaconda.com/pkgs/free/linux-64/${{ matrix.python }}.tar.bz2"
+          echo "${{ matrix.sha256 }}  python.tar.bz2" | sha256sum --check
+          mkdir "$RUNNER_TEMP/python"
+          tar xjf python.tar.bz2 -C "$RUNNER_TEMP/python"
+      # YAPF itself runs on a current Python, as it does for users
+      - run: pipx install yapf
+      - run: '"$RUNNER_TEMP/python/bin/python" tests/test_pyyapf.py -v'

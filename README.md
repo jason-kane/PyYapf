@@ -45,3 +45,8 @@ If there is something wrong with this plugin, [add an issue](https://github.com/
 ## LICENSE
 
 Apache v2 per LICENSE.  Do what you want; if you fix something please share it.
+
+## Development
+
+Run the tests with `python tests/test_pyyapf.py`. They need YAPF on the `PATH` and use a stand-in for Sublime Text, so Sublime Text itself is not needed.
+For coverage, use `coverage run tests/test_pyyapf.py` and then `coverage report`.
