@@ -1,0 +1,16 @@
+[run]
+branch = True
+include = PyYapf.py
+
+[report]
+show_missing = True
+fail_under = 95
+# Code for Sublime Text 2, which coverage.py cannot measure on Python 2.6. The
+# "legacy" job in .github/workflows/tests.yml runs the tests on it.
+exclude_lines =
+    pragma: no cover
+    except ImportError:
+    if not SUBLIME_3:
+    ERROR_FLAGS = sublime.DRAW_OUTLINED
+    import codecs
+    open_encoded = codecs.open
