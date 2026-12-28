@@ -8,6 +8,12 @@ By default, press `Ctrl-Alt-F` to format the current selection (or the entire do
 You can also `Ctrl-Shift-P` (Mac: `Cmd-Shift-P`) and select "PyYapf: Format Selection" or "PyYapf: Format Document".
 To automatically run YAPF on the current document before saving, use the `on_save` setting.
 
+## Style
+
+If your project has a `.style.yapf` file, a `[yapf]` section in `setup.cfg` or a `[tool.yapf]` section in `pyproject.toml`, that style is used.
+Otherwise PyYapf uses the `config` options in its settings, if you set any.
+To override a project's style file, set `config` under `"PyYapf"` in the settings of your Sublime project.
+
 ## Installation
 
 1.  Install YAPF (if you haven't already):
