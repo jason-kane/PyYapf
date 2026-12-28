@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # ubuntu-24.04 is the newest image that still offers Python 3.8
+        os: [ubuntu-24.04, windows-latest]
         # the versions Sublime Text 4 runs plugins on
         python-version: ["3.8", "3.14"]
     runs-on: ${{ matrix.os }}
