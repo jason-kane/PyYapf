@@ -14,11 +14,6 @@
       // report errors in popup dialog (in addition to status bar)
       "popup_errors": false,
 
-      // if no encoding is specified use this.  utf-8 is a good choice,
-      // ascii is (much) more restrictive.  any of these should work:
-      // https://docs.python.org/2/library/codecs.html#standard-encodings
-      "default_encoding": "UTF-8",
-
       // custom yapf style options
       //
       // these are used when the file's project has no style of its own. the style is searched for in the following manner:

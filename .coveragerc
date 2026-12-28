@@ -12,5 +12,4 @@ exclude_lines =
     except ImportError:
     if not SUBLIME_3:
     ERROR_FLAGS = sublime.DRAW_OUTLINED
-    import codecs
     open_encoded = codecs.open
