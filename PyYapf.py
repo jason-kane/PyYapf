@@ -1265,8 +1265,16 @@ class YapfPreviewEditCommand(sublime_plugin.TextCommand):
 
     def run(self, edit, edits):
         """`edits` is a sorted list of [begin, end, new text]."""
+        selection = self.view.sel()
+        only_cursors = all(region.empty() for region in selection)
         for begin, end, text in reversed(edits):
             self.view.replace(edit, sublime.Region(begin, end), text)
+        if only_cursors:
+            # Sublime Text selects the text that is inserted at a cursor
+            points = [region.begin() for region in selection]
+            selection.clear()
+            for point in points:
+                selection.add(sublime.Region(point, point))
 
 
 class EventListener(sublime_plugin.EventListener):

@@ -157,6 +157,17 @@ class PreviewView(View):
         if name == 'yapf_preview_edit':
             PyYapf.EventListener().on_modified(self)
 
+    def replace(self, edit, region, text):
+        cursors = [
+            other for other in self.selection
+            if other.empty() and other.a == region.begin()
+        ]
+        View.replace(self, edit, region, text)
+        # like Sublime Text, select what is inserted at a cursor
+        for other in cursors:
+            other.a = region.begin()
+            other.b = region.begin() + len(text)
+
     def type(self, old, new):
         """Replace text the way a user does."""
         assert self.text.count(old) == 1, (old, self.text)
@@ -704,6 +715,8 @@ class PluginTest(unittest.TestCase):
             self.assertTrue('// The column limit.' in window.settings.text)
             self.assertEqual('// mine' in settings, '// mine' in window.settings.text)
             self.assertEqual(window.settings.status, {})
+            for view in (window.settings, window.example):
+                self.assertTrue(all(s.empty() for s in view.sel()))
             # the options that are written out are the ones of the style
             preview = PyYapf.StylePreview.active[0]
             self.assertEqual(window.example.text, preview.format(
