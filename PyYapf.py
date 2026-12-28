@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Sublime Text 2-3 Plugin to invoke YAPF on a Python file.
+Sublime Text 2, 3 and 4 Plugin to invoke YAPF on a Python file.
 """
 from __future__ import print_function
 try:
@@ -512,7 +512,7 @@ class EventListener(sublime_plugin.EventListener):
                 for pattern in get_setting(view, "onsave_ignore_fn_glob"):
                     if fnmatch.fnmatch(view.file_name(), pattern):
                         print(
-                            'PyYapf: Skipping yapf, matches pattern {}'.
+                            'PyYapf: Skipping yapf, matches pattern {0}'.
                             format(pattern)
                         )
                         return
