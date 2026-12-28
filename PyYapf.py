@@ -152,6 +152,14 @@ class Yapf:
         else:
             self.debug('Encoding is %r', self.encoding)
 
+        self.custom_style_fname = None
+        cmd = self.find_yapf()
+        if not cmd or not cmd.strip():
+            sublime.error_message(
+                "YAPF not found. Install it or set 'yapf_command' in PyYapf's Settings."
+            )
+            return None
+
         # custom style options?
         custom_style = self.get_setting("config")
         if custom_style:
@@ -161,11 +169,9 @@ class Yapf:
                 'Using custom style (%s):\n%s', self.custom_style_fname,
                 open(self.custom_style_fname).read().strip()
             )
-        else:
-            self.custom_style_fname = None
 
         # use shlex.split because we should honor embedded quoted arguemnts
-        self.popen_args = shlex.split(self.find_yapf(), posix=False)
+        self.popen_args = shlex.split(cmd, posix=False)
         if self.custom_style_fname:
             self.popen_args += ['--style', self.custom_style_fname]
 
@@ -200,7 +206,7 @@ class Yapf:
     def find_yapf(self):
         """Find the yapf executable."""
         # default to what is in the settings file
-        cmd = self.get_setting("yapf_command")
+        cmd = self.get_setting("yapf_command") or ""
         cmd = os.path.expanduser(cmd)
 
         # sublime 2.x support per https://github.com/jason-kane/PyYapf/issues/53
@@ -453,6 +459,8 @@ class YapfSelectionCommand(sublime_plugin.TextCommand):
     def run(self, edit):
         """Sublime Text executes this when you trigger the TextCommand."""
         with Yapf(self.view) as yapf:
+            if yapf is None:
+                return
             # no selection?
             no_selection = all(s.empty() for s in self.view.sel())
             if no_selection:
@@ -490,7 +498,8 @@ class YapfDocumentCommand(sublime_plugin.TextCommand):
         """Sublime Text executes this when you trigger the TextCommand."""
         with PreserveSelectionAndView(self.view):
             with Yapf(self.view) as yapf:
-                yapf.format(edit)
+                if yapf is not None:
+                    yapf.format(edit)
 
 
 class EventListener(sublime_plugin.EventListener):
