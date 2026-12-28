@@ -857,6 +857,26 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(self.preview('{}').opened, None)
         self.assertEqual(len(sublime.errors), 3)
 
+    def test_config_in_the_shipped_settings(self):
+        path = os.path.join(
+            os.path.dirname(HERE), 'PyYapf.sublime-settings'
+        )
+        with open(path) as settings:
+            text = settings.read()
+        self.assertEqual(PyYapf.find_config(text), None)
+
+        # it is what YAPF does anyway, until the user changes something
+        text = text.replace('/*', '').replace('*/', '')
+        config = PyYapf.find_config(text)[0]
+        self.configure(config={'based_on_style': 'pep8'})
+        expected = View(PyYapf.PREVIEW_EXAMPLE)
+        expected.run_command('yapf_document')
+        self.configure(config=config)
+        view = View(PyYapf.PREVIEW_EXAMPLE)
+        view.run_command('yapf_document')
+        self.assertEqual(view.status, {})
+        self.assertEqual(view.text, expected.text)
+
 
 if __name__ == '__main__':
     if not YAPF:
