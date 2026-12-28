@@ -118,6 +118,81 @@ class View(object):
         command(self).run(None, **(args or {}))
 
 
+class PreviewView(View):
+    """A view that tells the plugin about changes, like Sublime Text does."""
+
+    count = 0
+
+    def __init__(self, text='', path=None, loading=False):
+        View.__init__(self, text, path=path)
+        PreviewView.count += 1
+        self.number = PreviewView.count
+        self.loading = loading
+        self.shown_at = None
+
+    def id(self):
+        return self.number
+
+    def is_loading(self):
+        return self.loading
+
+    def set_name(self, name):
+        self.name = name
+
+    def set_scratch(self, value):
+        self.scratch = value
+
+    def set_syntax_file(self, path):
+        self.syntax_file = path
+
+    def show(self, point):
+        self.shown_at = point
+
+    def run_command(self, name, args=None):
+        command = {
+            'yapf_preview_edit': PyYapf.YapfPreviewEditCommand,
+            'yapf_preview_start': PyYapf.YapfPreviewStartCommand,
+        }[name]
+        command(self).run(None, **(args or {}))
+        if name == 'yapf_preview_edit':
+            PyYapf.EventListener().on_modified(self)
+
+    def type(self, old, new):
+        """Replace text the way a user does."""
+        assert self.text.count(old) == 1, (old, self.text)
+        self.text = self.text.replace(old, new)
+        PyYapf.EventListener().on_modified(self)
+
+
+class PreviewWindow(object):
+    """The window that a preview opens."""
+
+    def __init__(self, settings, loading=False):
+        self.settings = PreviewView(settings, loading=loading)
+        self.example = None
+        self.opened = None
+
+    def extract_variables(self):
+        return {}
+
+    def new_file(self):
+        self.example = PreviewView()
+        return self.example
+
+    def open_file(self, path):
+        self.opened = path
+        return self.settings
+
+    def set_view_index(self, view, group, index):
+        pass
+
+    def focus_group(self, group):
+        pass
+
+    def run_command(self, name, args=None):
+        pass
+
+
 class Output(object):
     """Collects what is printed to Sublime Text's console."""
 
@@ -595,6 +670,179 @@ class PluginTest(unittest.TestCase):
         message = self.failed_install()
         self.assertTrue(broken['python3'] in message, message)
         self.assertTrue('no venv' in message, message)
+
+    def preview(self, settings, **kwargs):
+        """Open a preview, returns the window."""
+        if not sublime.data_dir or not os.path.isdir(sublime.data_dir):
+            self.use_data_dir()
+        window = PreviewWindow(settings, **kwargs)
+        self.replace(sublime, 'active_window', lambda: window)
+        self.replace(PyYapf.StylePreview, 'active', [])
+        PyYapf.YapfPreviewStyleCommand(None).run()
+        self.finish()
+        return window
+
+    def finish(self):
+        """Wait for the threads, and the threads that those start."""
+        while threading.active_count() > 1:
+            self.wait()
+
+    def config(self, window):
+        return PyYapf.find_config(window.settings.text)[0]
+
+    def test_preview_lists_all_options(self):
+        for settings in ('', '{}', '{\n}\n', '// mine\n{\n    "debug": false\n}\n'):
+            window = self.preview(settings)
+            self.assertTrue(window.opened.endswith(
+                os.path.join('Packages', 'User', 'PyYapf.sublime-settings')
+            ))
+            config = self.config(window)
+            self.assertEqual(config['BASED_ON_STYLE'], 'pep8')
+            self.assertEqual(config['COLUMN_LIMIT'], 79)
+            self.assertTrue(config['SPLIT_BEFORE_NAMED_ASSIGNS'] is True)
+            self.assertEqual(config['CONTINUATION_ALIGN_STYLE'], 'SPACE')
+            self.assertTrue('// The column limit.' in window.settings.text)
+            self.assertEqual('// mine' in settings, '// mine' in window.settings.text)
+            self.assertEqual(window.settings.status, {})
+            # the options that are written out are the ones of the style
+            preview = PyYapf.StylePreview.active[0]
+            self.assertEqual(window.example.text, preview.format(
+                {'based_on_style': 'pep8'}, PyYapf.PREVIEW_EXAMPLE
+            ))
+
+    def test_preview_keeps_what_the_config_has(self):
+        text = (
+            '{\n    "config": {\n        // two!\n'
+            '        "indent_width": 2  // yes, "two"\n    },\n'
+            '    "on_save": true,\n}\n'
+        )
+        window = self.preview(text)
+        start, end = text.split('  // yes')
+        self.assertTrue(window.settings.text.startswith(start + ',  // yes'))
+        self.assertTrue(window.settings.text.endswith('\n    },\n    "on_save": true,\n}\n'))
+        self.assertFalse('"INDENT_WIDTH":' in window.settings.text)
+        self.assertTrue('\n  def __init__' in window.example.text)
+
+        # nothing is left to add the next time
+        text = window.settings.text
+        self.assertEqual(self.preview(text).settings.text, text)
+
+    def test_preview_follows_the_config(self):
+        window = self.preview('{}')
+        before = window.example.text
+        window.settings.type('"INDENT_WIDTH": 4', '"INDENT_WIDTH": 2')
+        self.finish()
+        self.assertTrue('\n  def __init__' in window.example.text)
+        self.assertTrue(window.example.shown_at > 0)
+
+        # it starts from the original each time
+        window.settings.type('"INDENT_WIDTH": 2', '"INDENT_WIDTH": 4')
+        self.finish()
+        self.assertEqual(window.example.text, before)
+
+    def test_preview_reports_mistakes(self):
+        window = self.preview('{}')
+        before = window.example.text
+        for old, new, message in (
+            ('"INDENT_WIDTH": 4', '"INDENT_WIDTH": ', 'not valid'),
+            ('"INDENT_WIDTH": 4', '"INDENT_WIDTH": "x"', 'x'),
+            ('"INDENT_WIDTH": 4', '"NO_SUCH_OPTION": 4', 'no_such_option'),
+            ('"config": {', '"config": 1, "other": {', 'must be inside'),
+        ):
+            window.settings.type(old, new)
+            self.finish()
+            status = window.settings.status[PyYapf.KEY]
+            self.assertTrue(message in status.lower(), status)
+            self.assertEqual(window.example.text, before)
+            window.settings.type(new, old)
+            self.finish()
+            self.assertEqual(window.settings.status, {})
+
+    def test_preview_of_another_base_style(self):
+        window = self.preview('{"config": {"based_on_style": "pep8", "column_limit": 60}}')
+        window.settings.type('"pep8"', '"goo"')
+        self.finish()
+        self.assertTrue('goo' in window.settings.status[PyYapf.KEY])
+        window.settings.type('"goo"', '"google"')
+        self.finish()
+        config = self.config(window)
+        self.assertEqual(config['column_limit'], 60)
+        self.assertTrue(config['SPLIT_COMPLEX_COMPREHENSION'])
+        self.assertEqual(config['SPLIT_PENALTY_COMPREHENSION'], 2100)
+        preview = PyYapf.StylePreview.active[0]
+        self.assertEqual(window.example.text, preview.format(
+            {'based_on_style': 'google', 'column_limit': 60},
+            PyYapf.PREVIEW_EXAMPLE
+        ))
+
+    def test_preview_of_your_own_code(self):
+        window = self.preview('{}')
+        window.example.type(window.example.text, u"if a:\n    x = { 'a':1 } # \u6211\n")
+        self.finish()
+        self.assertTrue("{ 'a':1 }" in window.example.text)
+        window.settings.type('"INDENT_WIDTH": 4', '"INDENT_WIDTH": 2')
+        self.finish()
+        self.assertEqual(window.example.text, u"if a:\n  x = {'a': 1}  # \u6211\n")
+
+    def test_preview_waits_for_the_settings_to_load(self):
+        window = self.preview('', loading=True)
+        self.assertEqual(window.example.text, PyYapf.PREVIEW_EXAMPLE)
+        window.settings.text = '{"debug": false}'
+        for _ in range(2):
+            PyYapf.EventListener().on_load(window.settings)
+            self.finish()
+        self.assertEqual(self.config(window)['COLUMN_LIMIT'], 79)
+        self.assertNotEqual(window.example.text, PyYapf.PREVIEW_EXAMPLE)
+
+    def test_preview_leaves_broken_settings_alone(self):
+        for settings in ('{"config": ', '[]', '{"config": {"based_on_style": "x"}}'):
+            window = self.preview(settings)
+            self.assertEqual(window.settings.text, settings)
+            self.assertTrue(PyYapf.KEY in window.settings.status)
+            window.settings.type(settings, '{"config": {"INDENT_WIDTH": 2}}')
+            self.finish()
+            self.assertEqual(window.settings.status, {})
+            self.assertTrue('\n  def __init__' in window.example.text)
+
+    def test_preview_ignores_outdated_results(self):
+        window = self.preview('{}')
+        preview = PyYapf.StylePreview.active[0]
+        before = window.example.text
+        preview.update(preview.changes - 1)
+        preview.done(preview.changes - 1, 'pep8', preview.source, 'old', None)
+        preview.done(preview.changes, 'pep8', 'older code', 'old', None)
+        self.finish()
+        self.assertEqual(window.example.text, before)
+
+        PyYapf.EventListener().on_close(window.example)
+        PyYapf.EventListener().on_close(window.settings)
+        self.assertEqual(PyYapf.StylePreview.active, [])
+        window.settings.type('"INDENT_WIDTH": 4', '"INDENT_WIDTH": 2')
+        self.finish()
+        self.assertEqual(window.example.text, before)
+
+    def test_preview_installs_yapf(self):
+        self.hide_yapf()
+        self.fake_install(YAPF)
+        window = self.preview('{}')
+        self.assertEqual(len(sublime.questions), 1)
+        self.assertEqual(self.config(window)['COLUMN_LIMIT'], 79)
+
+    def test_preview_without_yapf(self):
+        self.hide_yapf()
+        window = self.preview('{}')
+        self.assertEqual(window.opened, None)
+        self.assertEqual(len(sublime.errors), 1)
+
+        self.configure(yapf_command=os.path.join(HERE, 'gone', 'yapf'))
+        self.assertEqual(self.preview('{}').opened, None)
+        self.assertEqual(len(sublime.errors), 2)
+
+        # a program that is not YAPF
+        self.configure(yapf_command='"%s"' % sys.executable)
+        self.replace(PyYapf, 'split_command', lambda command: [sys.executable])
+        self.assertEqual(self.preview('{}').opened, None)
+        self.assertEqual(len(sublime.errors), 3)
 
 
 if __name__ == '__main__':

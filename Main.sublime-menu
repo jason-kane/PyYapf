@@ -27,6 +27,10 @@
                 }
               },
               {
+                "caption": "Preview Style",
+                "command": "yapf_preview_style"
+              },
+              {
                 "caption": "Key Bindings",
                 "command": "edit_settings",
                 "args": {

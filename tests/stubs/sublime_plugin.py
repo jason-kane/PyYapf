@@ -6,5 +6,10 @@ class TextCommand(object):
         self.view = view
 
 
+class WindowCommand(object):
+    def __init__(self, window):
+        self.window = window
+
+
 class EventListener(object):
     pass

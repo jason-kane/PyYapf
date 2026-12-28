@@ -50,6 +50,10 @@ class Window(object):
         return {}
 
 
+def run_command(name, args=None):
+    pass
+
+
 def active_window():
     return Window()
 
