@@ -75,6 +75,39 @@ def save_style_to_tempfile(style):
     return fname
 
 
+def find_project_style(dirname):
+    """
+    Find the style file YAPF would use for a directory, or None.
+
+    This follows YAPF's own search through the parent directories. It leaves
+    out ~/.config/yapf/style, which does not belong to a project.
+    """
+    candidates = [
+        ('.style.yapf', None),
+        ('setup.cfg', br'^\[yapf\]'),
+        ('pyproject.toml', br'^\s*\[\s*tool\s*\.\s*yapf\s*\]'),
+    ]
+    dirname = os.path.abspath(dirname)
+    while True:
+        for name, section in candidates:
+            path = os.path.join(dirname, name)
+            if not os.path.isfile(path):
+                continue
+            if section is None:
+                return path
+            try:
+                with open(path, 'rb') as config_file:
+                    if re.search(section, config_file.read(), re.MULTILINE):
+                        return path
+            except (IOError, OSError):
+                pass  # not readable, YAPF skips it too
+
+        parent = os.path.dirname(dirname)
+        if parent == dirname:
+            return None
+        dirname = parent
+
+
 def dedent_text(text):
     """Strip initial whitespace from text but note how wide it is."""
     new_text = textwrap.dedent(text)
@@ -325,25 +358,12 @@ class Yapf:
                 )
             return None
 
-        # custom style options?
-        custom_style = self.get_setting("config")
-        if custom_style:
-            # write style file to temporary file
-            self.custom_style_fname = save_style_to_tempfile(custom_style)
-            with open(self.custom_style_fname) as style_file:
-                self.debug(
-                    'Using custom style (%s):\n%s', self.custom_style_fname,
-                    style_file.read().strip()
-                )
-
         self.popen_args = split_command(cmd)
-        if self.custom_style_fname:
-            self.popen_args += ['--style', self.custom_style_fname]
-
         # use directory of current file so that custom styles are found
         # properly
         fname = self.view.file_name()
         self.popen_cwd = os.path.dirname(fname) if fname else None
+        self.set_style()
 
         # specify encoding in environment
         self.popen_env = os.environ.copy()
@@ -361,6 +381,35 @@ class Yapf:
         """Context manager cleanup."""
         if self.custom_style_fname:
             os.unlink(self.custom_style_fname)
+
+    def set_style(self):
+        """
+        Choose the formatting style.
+
+        In order: "config" in the Sublime project, the project's own style
+        file, "config" in the plugin settings, and then YAPF's defaults.
+        """
+        project_settings = self.view.settings().get(SUBLIME_SETTINGS_KEY) or {}
+        if self.popen_cwd and 'config' not in project_settings:
+            style_fname = find_project_style(self.popen_cwd)
+            if style_fname:
+                self.debug('Using project style %s', style_fname)
+                # with use_stdin YAPF finds the file by itself, otherwise it
+                # would look next to our temporary file
+                if not self.get_setting("use_stdin"):
+                    self.popen_args += ['--style', style_fname]
+                return
+
+        custom_style = self.get_setting("config")
+        if custom_style:
+            # write style file to temporary file
+            self.custom_style_fname = save_style_to_tempfile(custom_style)
+            with open(self.custom_style_fname) as style_file:
+                self.debug(
+                    'Using custom style (%s):\n%s', self.custom_style_fname,
+                    style_file.read().strip()
+                )
+            self.popen_args += ['--style', self.custom_style_fname]
 
     def offer_install(self):
         """Offer to install YAPF. Returns False if that was turned down."""

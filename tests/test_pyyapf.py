@@ -32,7 +32,8 @@ class Selection(list):
 
 
 class View(object):
-    def __init__(self, text, selection=None, settings=None):
+    def __init__(self, text, selection=None, settings=None, path=None):
+        self.path = path or os.path.join(HERE, 'example.py')
         self.text = text
         self.selection = Selection(selection or [sublime.Region(0, 0)])
         self.view_settings = sublime.Settings(settings or {})
@@ -43,7 +44,7 @@ class View(object):
         return 'UTF-8'
 
     def file_name(self):
-        return os.path.join(HERE, 'example.py')
+        return self.path
 
     def size(self):
         return len(self.text)
@@ -150,6 +151,53 @@ class PluginTest(unittest.TestCase):
         view = View('if a:\n    b=1\n')
         view.run_command('yapf_document')
         self.assertEqual(view.text, 'if a:\n  b = 1\n')
+
+    def format_in_project(self, files, settings=None):
+        """Format a file two directories below the given project files."""
+        root = tempfile.mkdtemp(suffix=' project')
+        self.addCleanup(shutil.rmtree, root)
+        source = os.path.join(root, 'package', 'module')
+        os.makedirs(source)
+        for name, content in files.items():
+            with open(os.path.join(root, name), 'w') as fobj:
+                fobj.write(content)
+        view = View(
+            'if a:\n    b=1\n', settings=settings,
+            path=os.path.join(source, 'example.py')
+        )
+        view.run_command('yapf_document')
+        self.assertEqual(view.status, {})
+        return view.text
+
+    def test_project_style_wins_over_plugin_config(self):
+        self.configure(config={'based_on_style': 'pep8', 'INDENT_WIDTH': 8})
+        for use_stdin in (True, False):
+            self.configure(use_stdin=use_stdin)
+            for name, section in (
+                ('.style.yapf', 'style'),
+                ('setup.cfg', 'yapf'),
+                ('pyproject.toml', 'tool.yapf'),
+            ):
+                value = '"2"' if name == 'pyproject.toml' else '2'
+                text = self.format_in_project({
+                    name: '[%s]\nindent_width = %s\n' % (section, value)
+                })
+                self.assertEqual(text, 'if a:\n  b = 1\n', name)
+
+    def test_plugin_config_without_project_style(self):
+        self.configure(config={'based_on_style': 'pep8', 'INDENT_WIDTH': 8})
+        text = self.format_in_project({
+            'setup.cfg': '[metadata]\nname = x\n',
+            'pyproject.toml': '[tool.other]\nx = 1\n',
+        })
+        self.assertEqual(text, 'if a:\n        b = 1\n')
+
+    def test_sublime_project_config_wins_over_style_file(self):
+        text = self.format_in_project(
+            {'.style.yapf': '[style]\nindent_width = 2\n'},
+            settings={'PyYapf': {'config': {'INDENT_WIDTH': 6}}}
+        )
+        self.assertEqual(text, 'if a:\n      b = 1\n')
 
     def test_selection_keeps_indent(self):
         text = 'if a:\n    b=1\n    c=2\n'

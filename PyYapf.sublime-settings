@@ -21,11 +21,13 @@
 
       // custom yapf style options
       //
-      // if commented out then yapf will search for the formatting style in the following manner:
-      // 1. in the [style] section of a .style.yapf file in either the current directory or one of its parent directories.
-      // 2. in the [yapf] section of a setup.cfg file in either the current directory or one of its parent directories.
-      // 3. in the ~/.config/yapf/style file in your home directory.
-      // if none of those files are found, the default style is used (PEP8).
+      // these are used when the file's project has no style of its own. the style is searched for in the following manner:
+      // 1. "config" in the "PyYapf" settings of the Sublime project.
+      // 2. in the current directory and then each of its parent directories: a .style.yapf file,
+      //    the [yapf] section of a setup.cfg file, or the [tool.yapf] section of a pyproject.toml file.
+      // 3. "config" here.
+      // 4. in the ~/.config/yapf/style file in your home directory.
+      // if none of those are found, the default style is used (PEP8).
       //
       /*
       "config": {
