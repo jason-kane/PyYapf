@@ -14,6 +14,11 @@ If your project has a `.style.yapf` file, a `[yapf]` section in `setup.cfg` or a
 Otherwise PyYapf uses the `config` options in its settings, if you set any.
 To override a project's style file, set `config` under `"PyYapf"` in the settings of your Sublime project.
 
+To try out styles, choose "PyYapf: Preview Style" with `Ctrl-Shift-P` (Mac: `Cmd-Shift-P`).
+It opens your PyYapf settings next to an example, and formats the example again whenever you change `config`.
+All options of your YAPF version are listed there with their documentation. Your settings only change when you save the file.
+You can replace the example with code of your own.
+
 ## Installation
 
 1.  Install YAPF (if you haven't already):

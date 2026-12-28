@@ -9,8 +9,10 @@ except ImportError:
     import ConfigParser as configparser
 
 import codecs
+import difflib
 import errno
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -739,8 +741,562 @@ class YapfDocumentCommand(sublime_plugin.TextCommand):
                     yapf.format(edit)
 
 
+# The code shown in the preview. It is meant to react to as many of YAPF's
+# options as possible. Kept in a string because the package may be zipped.
+PREVIEW_EXAMPLE = '''\
+# An example for PyYapf
+"""An example. Edit it, or replace it with code of your own."""
+import os
+from a_very_long_or_indented_module_name import (first_long_name, second_long_name, third_name)
+DEBUG = True
+class Shape(object):
+
+    """Something that can be drawn."""
+    def __init__(self, name, width = 10, height = 20, *args, **kwargs):
+        self.name = name  # a trailing comment
+        self.area = width*height + 2*(width - 1) / 4
+
+        self.size = width ** 2
+    class Meta:
+        abstract = True
+
+    def describe(self, prefix: str='', maximum_length: int=80, separator: str=', ', suffix=None) -> str:
+        if not self.name: return prefix
+        def shorten(text): return text[1 : maximum_length - 1]
+        return shorten(separator.join([prefix, self.name, str(self.area), str(self.size), str(suffix)]))
+CONFIG = {'name': 'example', 'sizes': [1, 2, 3,], 'point': (1, 2,), 'nested': {'first_key': 'first value', 'second_key': 'second value'}}
+SHORT = {'key': 'value'}
+SINGLE = (1, )
+PAIR = [1, 2]
+MESSAGES = {'a_rather_long_dictionary_key': 'a string value that is much too long for the line' + str(DEBUG), 'short': 1,
+    ('a tuple used as a key, with a long first element', 'and a second element'): 'value'}
+MATRIX = [
+    1, 2, 3,
+    4, 5, 6  # the last row
+]
+def process(items, callback=None, retries=3):
+    result = some_object.filter(name='first', active=True).exclude(size=None).order_by('name').first_or_default()
+    total = [item.price * item.quantity for item in items if item.is_available and item.quantity > 0]
+    if (result is None and callback is not None or retries > 10 and total) or not os.path.exists('/tmp/example'):
+        raise ValueError('Something went wrong with %s after %d retries' % (result, retries), items)
+    flags = (os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_TRUNC | os.O_APPEND | os.O_NONBLOCK)
+    amount = (first_long_amount + second_long_amount - third_long_amount + fourth_long_amount * 2)
+    names = {item.name_of_item: item.price_including_tax for item in items if item.is_available}
+    register(result, total, )
+    label = 'a long label for many items' if len(items) > 100 else 'a label for only a few items' + str(flags)
+    ordered = sorted(items, key=lambda item: (item.category_name, item.price_including_tax, item.name_of_item))
+    callback({'result': result, 'total': total, 'label': label, 'ordered': ordered, 'flags': flags})
+    some_function_with_a_long_name(first_argument, second_argument)(third_argument_of_the_call, -retries)
+    values = items[retries+1 : len(items)-1]
+    x = 1       # comments that
+    longer = 2  # are aligned
+    return first_function(a=1, b=2), second_function(items, *values, key = 'value', **CONFIG), x if longer else -x
+'''
+
+BASE_STYLE_DOC = [
+    ' The predefined style to start from: pep8, google, yapf or facebook.'
+]
+
+PREVIEW_DELAY = 300  # milliseconds without typing before YAPF runs
+
+STRING_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL
+)
+STRING_OR_LAST_COMMA = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])')
+
+
+def blank_comments(text):
+    """Replace the comments in Sublime's JSON by as many spaces."""
+    return STRING_OR_COMMENT.sub(
+        lambda match: match.group()
+        if match.group().startswith('"') else ' ' * len(match.group()), text
+    )
+
+
+def plain_json(text):
+    """
+    Turn Sublime's JSON into standard JSON.
+
+    Everything stays at the same position, so that positions in the result
+    can be used to edit the original.
+    """
+    return STRING_OR_LAST_COMMA.sub(
+        lambda match: match.group()
+        if match.group().startswith('"') else ' ', blank_comments(text)
+    )
+
+
+def json_members(text, pos):
+    """
+    Find the members of the JSON object that starts at `pos`.
+
+    Returns {key: (value, begin, end)}, with the position of the value.
+    """
+    decoder = json.JSONDecoder()
+
+    def skip(pos):
+        while text[pos] in ' \t\r\n,:':
+            pos += 1
+        return pos
+
+    members = {}
+    pos = skip(pos + 1)
+    while text[pos] != '}':
+        key, pos = decoder.raw_decode(text, idx=pos)
+        begin = skip(pos)
+        value, pos = decoder.raw_decode(text, idx=begin)
+        members[key] = (value, begin, pos)
+        pos = skip(pos)
+    return members
+
+
+def find_config(text):
+    """
+    Find "config" in the text of a settings file.
+
+    Returns (value, begin, end), or None. Raises ValueError if the text is not
+    valid.
+    """
+    text = plain_json(text)
+    if not text.strip():
+        return None
+    if not isinstance(json.loads(text), dict):
+        raise ValueError('the settings must be inside { }')
+    config = json_members(text, text.index('{')).get('config')
+    if config and not isinstance(config[0], dict):
+        raise ValueError('"config" must be inside { }')
+    return config
+
+
+def base_style(config):
+    """Return the name of the predefined style that a config starts from."""
+    for key, value in config.items():
+        if key.lower() == 'based_on_style':
+            return str(value).lower()
+    return 'pep8'
+
+
+def parse_style_help(text):
+    """
+    Parse the output of "yapf --style-help".
+
+    Returns a list of (option, value, lines of documentation).
+    """
+    options = []
+    doc = []
+    for line in text.splitlines():
+        if line.startswith('#'):
+            doc.append(line[1:].rstrip())
+        elif '=' in line:
+            key, value = line.split('=', 1)
+            if value in ('True', 'False'):
+                value = value == 'True'
+            elif re.match(r'-?\d+$', value):
+                value = int(value)
+            while doc and not doc[0]:
+                del doc[0]
+            while doc and not doc[-1]:
+                del doc[-1]
+            options.append((key.strip().upper(), value, doc))
+            doc = []
+    return options
+
+
+def document_config(text, options):
+    """
+    Add all options that "config" does not have yet, with documentation.
+
+    What is there already is not touched. Returns a list of edits, which are
+    (begin, end, new text).
+    """
+    if not text.strip():
+        return [(0, len(text), '{\n%s\n}\n' % documented_config(options))]
+
+    config = find_config(text)
+    if config is None:
+        close = plain_json(text).rindex('}')
+        return add_members(text, close, documented_config(options), '')
+
+    value, begin, end = config
+    present = set(key.upper() for key in value)
+    missing = [option for option in options if option[0] not in present]
+    if not missing:
+        return []
+    line = text[text.rfind('\n', 0, begin) + 1:begin]
+    indentation = line[:len(line) - len(line.lstrip())]
+    return add_members(
+        text, end - 1, documented_options(missing, indentation + '    '),
+        indentation
+    )
+
+
+def documented_options(options, indentation):
+    """Write options the way they appear in the settings file."""
+    return '\n\n'.join(
+        '\n'.join(
+            [(indentation + '//' + line) for line in doc] +
+            ['%s"%s": %s,' % (indentation, key, json.dumps(value))]
+        ) for key, value, doc in options
+    )
+
+
+def documented_config(options):
+    """Write a complete "config"."""
+    return '    "config": {\n%s\n    }' % documented_options(options, ' ' * 8)
+
+
+def add_members(text, close, members, indentation):
+    """Return the edits that add members to an object closed at `close`."""
+    before = blank_comments(text)[:close].rstrip()
+    edits = []
+    if before[-1] not in '{,':
+        edits.append((len(before), len(before), ','))
+    start = len(text[:close].rstrip(' \t'))
+    if text[start - 1] == '\n':
+        edits.append((start, close, '\n%s\n%s' % (members, indentation)))
+    else:
+        edits.append((close, close, '\n%s\n%s' % (members, indentation)))
+    return edits
+
+
+def switch_base(text, old, new):
+    """
+    Return the edits for a config that changed to another predefined style.
+
+    An option that still has the value of the old style gets the one of the new
+    style. Otherwise "based_on_style" would have no effect, as all options are
+    listed. `old` and `new` are what parse_style_help returns.
+    """
+    config, begin, _ = find_config(text)
+    old = dict((key, json.dumps(value)) for key, value, _ in old)
+    new = dict((key, json.dumps(value)) for key, value, _ in new)
+    edits = []
+    for key, (value, begin, end) in json_members(plain_json(text),
+                                                 begin).items():
+        key = key.upper()
+        if key == 'BASED_ON_STYLE' or key not in old or key not in new:
+            continue
+        if json.dumps(value) == old[key] != new[key]:
+            edits.append((begin, end, new[key]))
+    return sorted(edits)
+
+
+def changed_lines(old, new):
+    """Return the edits that turn one text into another, line by line."""
+    old = old.splitlines(True)
+    new = new.splitlines(True)
+    starts = [0]
+    for line in old:
+        starts.append(starts[-1] + len(line))
+    return [
+        (starts[a], starts[b], ''.join(new[c:d]))
+        for tag, a, b, c, d in difflib.SequenceMatcher(None, old, new).
+        get_opcodes() if tag != 'equal'
+    ]
+
+
+class PreviewError(Exception):
+    """The preview could not be made, for a reason the user should see."""
+
+
+class StylePreview:
+    """
+    Shows the settings next to an example that follows their "config".
+
+    YAPF runs in a thread, so that typing is not held up. Everything else
+    happens on the main thread.
+    """
+
+    # the open previews
+    active = []
+
+    # held while YAPF runs in the background, so that it runs once at a time
+    lock = threading.Lock()
+
+    def __init__(self, window):
+        self.window = window
+        self.command = None  # how to start YAPF
+        self.settings_view = None
+        self.filled = False  # the settings are loaded and documented
+        self.styles = {}  # what parse_style_help returns, by predefined style
+        self.base = None  # the predefined style the listed options are from
+        self.changes = 0  # counts changes, to notice outdated results
+
+        self.source = self.shown = PREVIEW_EXAMPLE
+        self.example_view = window.new_file()
+        self.example_view.set_name('PyYapf: Example')
+        self.example_view.set_scratch(True)
+        self.example_view.set_syntax_file(
+            'Packages/Python/Python.%s' %
+            ('sublime-syntax' if SUBLIME_3 else 'tmLanguage')
+        )
+        window.set_view_index(self.example_view, 1, 0)
+        self.active.append(self)
+        self.edit(self.example_view, [(0, 0, self.source)])
+
+    @classmethod
+    def find(cls, view):
+        """Return the preview that a view belongs to, or None."""
+        for preview in cls.active:
+            for other in (preview.example_view, preview.settings_view):
+                if other is not None and other.id() == view.id():
+                    return preview
+        return None
+
+    @staticmethod
+    def edit(view, edits):
+        """Change the text of a view."""
+        view.run_command(
+            'yapf_preview_edit', {'edits': [list(edit) for edit in edits]}
+        )
+
+    @staticmethod
+    def text(view):
+        """Return the whole text of a view."""
+        return view.substr(sublime.Region(0, view.size()))
+
+    def start(self):
+        """Find YAPF, installing it if necessary, and open the settings."""
+        yapf = Yapf(self.example_view, retry='yapf_preview_start')
+        command = yapf.find_yapf()
+        if not command or not command.strip():
+            if not yapf.offer_install():
+                sublime.error_message(
+                    "YAPF not found. Install it or set 'yapf_command' in PyYapf's Settings."
+                )
+            return
+        yapf.popen_args = self.command = split_command(command)
+        try:
+            self.style_options('pep8')
+        except OSError as err:
+            yapf.report_popen_error(err)
+            return
+        except PreviewError as err:
+            sublime.error_message('PyYapf: %s' % err)
+            return
+
+        # not before YAPF is found, as that can change the settings file
+        self.window.focus_group(0)
+        self.settings_view = self.window.open_file(
+            os.path.join(
+                sublime.packages_path(), 'User', PLUGIN_SETTINGS_FILE
+            )
+        )
+        if not self.settings_view.is_loading():
+            self.fill()
+
+    def fill(self):
+        """List all options in the settings. The user decides about saving."""
+        if self.filled:
+            return
+        self.filled = True
+        text = self.text(self.settings_view)
+        try:
+            config = find_config(text)
+            base = base_style(config[0]) if config else 'pep8'
+            edits = document_config(text, self.style_options(base))
+        except (ValueError, PreviewError) as err:
+            # leave the file alone, and go on once the user has corrected it
+            self.report(str(err))
+            return
+        self.base = base
+        if edits:
+            self.edit(self.settings_view, edits)
+        self.changed(0)
+
+    def modified(self, view):
+        """React to a change in one of the views."""
+        if view.id() == self.example_view.id():
+            text = self.text(view)
+            if text != self.shown:
+                # the user's own code, formatted at the next change of style
+                self.source = self.shown = text
+        elif self.filled:
+            self.changed(PREVIEW_DELAY)
+
+    def changed(self, delay):
+        """Update the example after a delay, unless there are more changes."""
+        self.changes += 1
+        number = self.changes
+        sublime.set_timeout(lambda: self.update(number), delay)
+
+    def outdated(self, number):
+        """Tell if something changed in the meantime."""
+        return number != self.changes or self not in self.active
+
+    def update(self, number):
+        """Format the example with the config as it is now."""
+        if self.outdated(number):
+            return
+        try:
+            config = find_config(self.text(self.settings_view))
+        except ValueError as err:
+            self.report('settings are not valid: %s' % err)
+            return
+        args = (number, config[0] if config else {}, self.source)
+        threading.Thread(target=self.work, args=args).start()
+
+    def work(self, number, config, source):
+        """Run YAPF in the background, then go on in the main thread."""
+        error = text = None
+        base = base_style(config)
+        with self.lock:
+            if self.outdated(number):
+                return
+            try:
+                # first, as this also finds out if there is such a style
+                self.style_options(base)
+                text = self.format(config, source)
+            except Exception as err:  # pylint: disable=broad-except
+                error = str(err)
+        sublime.set_timeout(
+            lambda: self.done(number, base, source, text, error), 0
+        )
+
+    def done(self, number, base, source, text, error):
+        """Show the result."""
+        if self.outdated(number):
+            return
+        if error:
+            self.report(error)
+            return
+
+        old_base = self.base
+        self.base = base
+        if old_base not in (None, base):
+            edits = switch_base(
+                self.text(self.settings_view), self.styles[old_base],
+                self.styles[base]
+            )
+            if edits:
+                # this is a change like any other, so it updates the example
+                self.edit(self.settings_view, edits)
+                return
+
+        self.settings_view.erase_status(KEY)
+        if source != self.source:
+            return  # do not overwrite what the user just typed
+        edits = changed_lines(self.shown, text)
+        self.shown = text
+        if edits:
+            self.edit(self.example_view, edits)
+            self.example_view.show(edits[0][0])
+
+    def report(self, error):
+        """Show an error, and leave the example as it is."""
+        self.settings_view.set_status(KEY, 'PyYapf: %s' % error)
+
+    def style_options(self, base):
+        """Return all options with their values in a predefined style."""
+        if base not in self.styles:
+            options = parse_style_help(
+                self.run_yapf(['--style-help', '--style', base])
+            )
+            if not options:
+                raise PreviewError("'yapf_command' did not list any options")
+            # YAPF leaves this one out
+            self.styles[base] = [('BASED_ON_STYLE', base, BASE_STYLE_DOC)
+                                 ] + options
+        return self.styles[base]
+
+    def format(self, config, source):
+        """Format source code according to a config."""
+        style_fname = save_style_to_tempfile(config)
+        try:
+            return self.run_yapf(['--style', style_fname], source)
+        finally:
+            os.unlink(style_fname)
+
+    def run_yapf(self, args, text=''):
+        """Run YAPF and return its output."""
+        env = os.environ.copy()
+        env['LANG'] = 'UTF-8'
+        popen = subprocess.Popen(
+            self.command + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE,
+            env=env,
+            # Python 2 would pass the pipes on to any YAPF started meanwhile,
+            # and each would wait for the other. Not possible on Windows there.
+            close_fds=sys.platform != 'win32',
+            startupinfo=hidden_startupinfo()
+        )
+        stdout, stderr = popen.communicate(text.encode('utf-8'))
+        if popen.returncode not in (0, 2):
+            lines = stderr.decode('utf-8', 'replace').strip().splitlines()
+            raise PreviewError(lines[-1] if lines else 'YAPF failed')
+        return stdout.decode('utf-8').replace(os.linesep, '\n')
+
+
+class YapfPreviewStyleCommand(sublime_plugin.WindowCommand):
+    """
+    The "yapf_preview_style" command opens the settings beside an example.
+
+    The example is formatted again whenever "config" changes.
+    """
+
+    def run(self):
+        """Sublime Text executes this when you trigger the WindowCommand."""
+        sublime.run_command('new_window')
+        window = sublime.active_window()
+        window.run_command(
+            'set_layout', {
+                'cols': [0.0, 0.5, 1.0],
+                'rows': [0.0, 1.0],
+                'cells': [[0, 0, 1, 1], [1, 0, 2, 1]]
+            }
+        )
+        StylePreview(window).start()
+
+
+class YapfPreviewStartCommand(sublime_plugin.TextCommand):
+    """Goes on with a preview after YAPF has been installed."""
+
+    def run(self, edit):
+        """Run on the example."""
+        preview = StylePreview.find(self.view)
+        if preview:
+            preview.start()
+
+
+class YapfPreviewEditCommand(sublime_plugin.TextCommand):
+    """Applies edits, since only a TextCommand can change a view."""
+
+    def run(self, edit, edits):
+        """`edits` is a sorted list of [begin, end, new text]."""
+        selection = self.view.sel()
+        only_cursors = all(region.empty() for region in selection)
+        for begin, end, text in reversed(edits):
+            self.view.replace(edit, sublime.Region(begin, end), text)
+        if only_cursors:
+            # Sublime Text selects the text that is inserted at a cursor
+            points = [region.begin() for region in selection]
+            selection.clear()
+            for point in points:
+                selection.add(sublime.Region(point, point))
+
+
 class EventListener(sublime_plugin.EventListener):
-    """Hook in to detect when a file is saved."""
+    """Hook in to detect when a file is saved, or changed in a preview."""
+
+    def on_load(self, view):  # pylint: disable=no-self-use
+        """The settings file of a preview has been read."""
+        preview = StylePreview.find(view)
+        if preview:
+            preview.fill()
+
+    def on_modified(self, view):  # pylint: disable=no-self-use
+        """Keep the preview up to date."""
+        preview = StylePreview.find(view)
+        if preview:
+            preview.modified(view)
+
+    def on_close(self, view):  # pylint: disable=no-self-use
+        """A preview needs both of its views."""
+        preview = StylePreview.find(view)
+        if preview:
+            StylePreview.active.remove(preview)
 
     def on_pre_save(self, view):  # pylint: disable=no-self-use
         """Before we let ST save the file, run yapf on it."""
