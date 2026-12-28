@@ -8,6 +8,7 @@ try:
 except ImportError:
     import ConfigParser as configparser
 
+import errno
 import fnmatch
 import os
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 
 import sublime
 import sublime_plugin
@@ -135,6 +137,156 @@ else:
     ERROR_FLAGS = sublime.DRAW_OUTLINED
 
 
+def split_command(cmd):
+    """Split a command into arguments, unless it is a path to a file."""
+    if os.path.isfile(cmd):
+        # may contain spaces
+        return [cmd]
+
+    # use shlex.split because we should honor embedded quoted arguemnts
+    return shlex.split(cmd, posix=False)
+
+
+def hidden_startupinfo():
+    """Hide the console window on Windows."""
+    if sys.platform not in ('win32', 'cygwin'):
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags = subprocess.CREATE_NEW_CONSOLE | subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return info
+
+
+class InstallError(Exception):
+    """YAPF could not be installed."""
+
+
+def run_installer(args):
+    """Run one step of the installation, raise InstallError if it fails."""
+    env = os.environ.copy()
+    env.pop('PYTHONHOME', None)
+    env.pop('PYTHONPATH', None)
+    try:
+        popen = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE,
+            env=env,
+            startupinfo=hidden_startupinfo()
+        )
+    except OSError as err:
+        raise InstallError(str(err))
+    output = popen.communicate()[0].decode('utf-8', 'replace').strip()
+    if popen.returncode != 0:
+        raise InstallError(output or '%s failed' % args[0])
+
+
+def install_yapf(target):
+    """
+    Install YAPF in a virtual environment at `target`, return its executable.
+
+    A separate environment leaves the user's own Python alone, and also works
+    where the system Python refuses "pip install".
+    """
+    pythons = [
+        [path] + args
+        for path, args in [
+            (which('py'), ['-3']),
+            (which('python3'), []),
+            (which('python'), []),
+        ] if path
+    ]
+    if not pythons:
+        raise InstallError('Python 3 was not found.')
+
+    windows = sys.platform == 'win32'
+    bin_dir = os.path.join(target, 'Scripts' if windows else 'bin')
+    suffix = '.exe' if windows else ''
+
+    errors = []
+    for python in pythons:
+        try:
+            run_installer(python + ['-m', 'venv', '--clear', target])
+            run_installer(
+                [
+                    os.path.join(bin_dir, 'python' + suffix), '-m', 'pip',
+                    'install', '--disable-pip-version-check', 'yapf'
+                ]
+            )
+            return os.path.join(bin_dir, 'yapf' + suffix)
+        except InstallError as err:
+            errors.append('%s: %s' % (python[0], err))
+    raise InstallError('\n\n'.join(errors))
+
+
+class Installer:
+    """Offers to install YAPF, and does so without blocking the editor."""
+
+    running = False
+    declined = False
+
+    @classmethod
+    def offer(cls, view, retry):
+        """
+        Ask to install YAPF. Returns False if the user does not want it.
+
+        `retry` is the command to run once YAPF is installed, if any.
+        """
+        if cls.running:
+            sublime.status_message('PyYapf: still installing YAPF')
+            return True
+
+        # ask once per session, otherwise "on_save" would ask on every save
+        if cls.declined:
+            return False
+        if not sublime.ok_cancel_dialog(
+            "PyYapf needs YAPF, which was not found. Install it now?\n\n"
+            "This downloads YAPF from PyPI into Sublime Text's data folder. "
+            "Your own Python packages are not changed.", "Install YAPF"
+        ):
+            cls.declined = True
+            return False
+
+        cls.running = True
+        sublime.status_message('PyYapf: installing YAPF...')
+        target = os.path.join(
+            os.path.dirname(sublime.packages_path()), 'Package Storage',
+            'PyYapf', 'venv'
+        )
+        threading.Thread(target=cls.work, args=(target, view, retry)).start()
+        return True
+
+    @classmethod
+    def work(cls, target, view, retry):
+        """Install in the background, then report on the main thread."""
+        cmd = error = None
+        try:
+            cmd = install_yapf(target)
+        except Exception as err:  # pylint: disable=broad-except
+            error = str(err)
+        sublime.set_timeout(lambda: cls.done(cmd, error, view, retry), 0)
+
+    @classmethod
+    def done(cls, cmd, error, view, retry):
+        """Use the new YAPF, or explain why there is none."""
+        cls.running = False
+        if error:
+            print('PyYapf: installing YAPF failed:\n%s' % error)
+            sublime.error_message(
+                "PyYapf could not install YAPF.\n\n%s\n\nInstall it yourself "
+                "or set 'yapf_command' in PyYapf's Settings." % error[-1000:]
+            )
+            return
+
+        settings = sublime.load_settings(PLUGIN_SETTINGS_FILE)
+        settings.set('yapf_command', cmd)
+        sublime.save_settings(PLUGIN_SETTINGS_FILE)
+        sublime.status_message('PyYapf: YAPF is installed')
+        if retry:
+            view.run_command(retry)
+
+
 class Yapf:
     """
     This class wraps YAPF invocation.
@@ -142,9 +294,14 @@ class Yapf:
     Includes encoding/decoding and error handling.
     """
 
-    def __init__(self, view):
-        """We are tied to a specific view (an open file in sublime)."""
+    def __init__(self, view, retry=None):
+        """
+        We are tied to a specific view (an open file in sublime).
+
+        `retry` is the command to run again if YAPF had to be installed first.
+        """
         self.view = view
+        self.retry = retry
 
     def __enter__(self):
         """Sublime calls plugins 'with' a context manager."""
@@ -162,9 +319,10 @@ class Yapf:
         self.custom_style_fname = None
         cmd = self.find_yapf()
         if not cmd or not cmd.strip():
-            sublime.error_message(
-                "YAPF not found. Install it or set 'yapf_command' in PyYapf's Settings."
-            )
+            if not self.offer_install():
+                sublime.error_message(
+                    "YAPF not found. Install it or set 'yapf_command' in PyYapf's Settings."
+                )
             return None
 
         # custom style options?
@@ -178,8 +336,7 @@ class Yapf:
                     style_file.read().strip()
                 )
 
-        # use shlex.split because we should honor embedded quoted arguemnts
-        self.popen_args = shlex.split(cmd, posix=False)
+        self.popen_args = split_command(cmd)
         if self.custom_style_fname:
             self.popen_args += ['--style', self.custom_style_fname]
 
@@ -192,13 +349,7 @@ class Yapf:
         self.popen_env = os.environ.copy()
         self.popen_env['LANG'] = str(self.encoding)
 
-        # win32: hide console window
-        if sys.platform in ('win32', 'cygwin'):
-            self.popen_startupinfo = subprocess.STARTUPINFO()
-            self.popen_startupinfo.dwFlags = subprocess.CREATE_NEW_CONSOLE | subprocess.STARTF_USESHOWWINDOW
-            self.popen_startupinfo.wShowWindow = subprocess.SW_HIDE
-        else:
-            self.popen_startupinfo = None
+        self.popen_startupinfo = hidden_startupinfo()
 
         # clear marked regions and status
         self.view.erase_regions(KEY)
@@ -210,6 +361,24 @@ class Yapf:
         """Context manager cleanup."""
         if self.custom_style_fname:
             os.unlink(self.custom_style_fname)
+
+    def offer_install(self):
+        """Offer to install YAPF. Returns False if that was turned down."""
+        # a project's own yapf_command would hide the one we install
+        project = self.view.settings().get(SUBLIME_SETTINGS_KEY) or {}
+        if 'yapf_command' in project:
+            return False
+        return Installer.offer(self.view, self.retry)
+
+    def report_popen_error(self, err):
+        """Handle YAPF not starting, which includes it having been removed."""
+        missing = err.errno == errno.ENOENT and not which(self.popen_args[0])
+        if missing and self.offer_install():
+            return
+
+        # always show error in popup
+        msg = "You may need to install YAPF and/or configure 'yapf_command' in PyYapf's Settings."
+        sublime.error_message("OSError: %s\n\n%s" % (err, msg))
 
     def find_yapf(self):
         """Find the yapf executable."""
@@ -282,9 +451,7 @@ class Yapf:
                     startupinfo=self.popen_startupinfo
                 )
             except OSError as err:
-                # always show error in popup
-                msg = "You may need to install YAPF and/or configure 'yapf_command' in PyYapf's Settings."
-                sublime.error_message("OSError: %s\n\n%s" % (err, msg))
+                self.report_popen_error(err)
                 return
             encoded_stdout, encoded_stderr = popen.communicate(encoded_text)
             text = encoded_stdout.decode(self.encoding)
@@ -313,9 +480,7 @@ class Yapf:
                         startupinfo=self.popen_startupinfo
                     )
                 except OSError as err:
-                    # always show error in popup
-                    msg = "You may need to install YAPF and/or configure 'yapf_command' in PyYapf's Settings."
-                    sublime.error_message("OSError: %s\n\n%s" % (err, msg))
+                    self.report_popen_error(err)
                     return
 
                 encoded_stdout, encoded_stderr = popen.communicate()
@@ -466,7 +631,7 @@ class YapfSelectionCommand(sublime_plugin.TextCommand):
 
     def run(self, edit):
         """Sublime Text executes this when you trigger the TextCommand."""
-        with Yapf(self.view) as yapf:
+        with Yapf(self.view, retry='yapf_selection') as yapf:
             if yapf is None:
                 return
             # no selection?
@@ -502,10 +667,12 @@ class YapfDocumentCommand(sublime_plugin.TextCommand):
         """
         return is_python(self.view)
 
-    def run(self, edit):
+    def run(self, edit, saving=False):
         """Sublime Text executes this when you trigger the TextCommand."""
+        # formatting again after a save would leave the file with unsaved changes
+        retry = None if saving else 'yapf_document'
         with PreserveSelectionAndView(self.view):
-            with Yapf(self.view) as yapf:
+            with Yapf(self.view, retry=retry) as yapf:
                 if yapf is not None:
                     yapf.format(edit)
 
@@ -525,7 +692,7 @@ class EventListener(sublime_plugin.EventListener):
                         )
                         return
 
-            view.run_command('yapf_document')
+            view.run_command('yapf_document', {'saving': True})
 
 
 def get_setting(view, key, default_value=None):

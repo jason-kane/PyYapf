@@ -1,4 +1,5 @@
 """Minimal stand-in for the parts of the Sublime Text API the plugin uses."""
+import os
 
 DRAW_NO_FILL = 1
 DRAW_NO_OUTLINE = 2
@@ -6,6 +7,9 @@ DRAW_SQUIGGLY_UNDERLINE = 4
 DRAW_OUTLINED = 8
 
 errors = []
+questions = []
+answer = False  # what the user picks in ok_cancel_dialog
+data_dir = None
 
 
 class Region(object):
@@ -64,3 +68,20 @@ def save_settings(name):
 
 def error_message(msg):
     errors.append(msg)
+
+
+def ok_cancel_dialog(msg, ok_title=''):
+    questions.append(msg)
+    return answer
+
+
+def status_message(msg):
+    pass
+
+
+def packages_path():
+    return os.path.join(data_dir, 'Packages')
+
+
+def set_timeout(callback, delay):
+    callback()

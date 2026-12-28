@@ -14,6 +14,7 @@ To automatically run YAPF on the current document before saving, use the `on_sav
    ```
    pip install yapf
    ```
+   If you skip this step, PyYapf offers to install YAPF for you the first time it needs it.
 
 2.  Install Sublime Package Control by following the instructions [here](https://packagecontrol.io/installation) (if you haven't already).
 
