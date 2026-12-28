@@ -8,6 +8,7 @@ try:
 except ImportError:
     import ConfigParser as configparser
 
+import codecs
 import errno
 import fnmatch
 import os
@@ -138,6 +139,24 @@ def indent_text(text, indent, trailing_nl):
     return text
 
 
+def declared_encoding(text):
+    """
+    Return the encoding YAPF uses for a file with this text.
+
+    That is the one in its "coding" comment (PEP 263), or else UTF-8.
+    """
+    for line in text.split('\n')[:2]:
+        match = re.match(r'[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)', line)
+        if match:
+            try:
+                return codecs.lookup(str(match.group(1))).name
+            except (LookupError, UnicodeEncodeError):
+                break  # YAPF reports this better than we can
+        if line.strip() and not line.lstrip().startswith('#'):
+            break
+    return 'utf-8'
+
+
 def parse_error_line(err_lines):
     """Parse YAPF output to determine line on which error occurred."""
     msg = err_lines[-1]
@@ -160,8 +179,11 @@ def parse_error_line(err_lines):
     #     if:
     #       ^
     # SyntaxError: invalid syntax
-    if len(err_lines) >= 4 and ', line' in err_lines[-4]:
-        return int(err_lines[-4].rsplit(None, 1)[1])
+    if len(err_lines) >= 4:
+        # a line of YAPF's own traceback goes on with ", in <function>"
+        match = re.search(r', line (\d+)$', err_lines[-4])
+        if match:
+            return int(match.group(1))
 
 
 if SUBLIME_3:
@@ -338,17 +360,6 @@ class Yapf:
 
     def __enter__(self):
         """Sublime calls plugins 'with' a context manager."""
-        # determine encoding
-        self.encoding = self.view.encoding()
-        if self.encoding in ['Undefined', None]:
-            self.encoding = self.get_setting('default_encoding')
-            self.debug(
-                'Encoding is not specified, falling back to default %r',
-                self.encoding
-            )
-        else:
-            self.debug('Encoding is %r', self.encoding)
-
         self.custom_style_fname = None
         cmd = self.find_yapf()
         if not cmd or not cmd.strip():
@@ -367,7 +378,7 @@ class Yapf:
 
         # specify encoding in environment
         self.popen_env = os.environ.copy()
-        self.popen_env['LANG'] = str(self.encoding)
+        self.popen_env['LANG'] = 'UTF-8'
 
         self.popen_startupinfo = hidden_startupinfo()
 
@@ -474,19 +485,22 @@ class Yapf:
         text, indent, trailing_nl = dedent_text(text)
         self.debug('Detected indent %r', indent)
 
-        # encode text
+        # the encoding in Sublime Text does not matter here: YAPF expects UTF-8
+        # on stdin, and decides for itself how to read a file
+        use_stdin = self.get_setting("use_stdin")
+        encoding = 'utf-8' if use_stdin else declared_encoding(text)
+        self.debug('Passing text to YAPF as %s', encoding)
         try:
-            encoded_text = text.encode(self.encoding)
+            encoded_text = text.encode(encoding)
         except UnicodeEncodeError as err:
-            msg = (
-                "You may need to re-open this file with a different encoding."
-                " Current encoding is %r." % self.encoding
+            self.error(
+                "UnicodeEncodeError: %s\n\nThe file declares that its encoding"
+                " is %s, which does not have this character.", err, encoding
             )
-            self.error("UnicodeEncodeError: %s\n\n%s", err, msg)
             return
 
         # pass source code to be formatted on stdin?
-        if self.get_setting("use_stdin"):
+        if use_stdin:
             # run yapf
             self.debug('Running %s in %s', self.popen_args, self.popen_cwd)
             try:
@@ -503,7 +517,7 @@ class Yapf:
                 self.report_popen_error(err)
                 return
             encoded_stdout, encoded_stderr = popen.communicate(encoded_text)
-            text = encoded_stdout.decode(self.encoding)
+            text = encoded_stdout.decode(encoding)
         else:
             # do _not_ use stdin. this avoids a unicode defect in yapf, see
             # https://github.com/google/yapf/pull/145. the downside is that
@@ -537,10 +551,9 @@ class Yapf:
                 if SUBLIME_3:
                     open_encoded = open
                 else:
-                    import codecs
                     open_encoded = codecs.open
 
-                with open_encoded(temp_filename, encoding=self.encoding) as fp:
+                with open_encoded(temp_filename, encoding=encoding) as fp:
                     text = fp.read()
             finally:
                 os.unlink(temp_filename)
@@ -549,7 +562,7 @@ class Yapf:
 
         # handle errors (since yapf>=0.3, exit code 2 means changed, not error)
         if popen.returncode not in (0, 2):
-            stderr = encoded_stderr.decode(self.encoding)
+            stderr = encoded_stderr.decode('utf-8', 'replace')
             stderr = stderr.replace(os.linesep, '\n')
             self.debug('Error:\n%s', stderr)
 

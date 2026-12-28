@@ -142,7 +142,6 @@ class PluginTest(unittest.TestCase):
             'yapf_command': YAPF,
             'use_stdin': True,
             'use_entire_file_if_no_selection': True,
-            'default_encoding': 'UTF-8',
             'config': {'based_on_style': 'pep8'},
         })
 
@@ -471,19 +470,54 @@ class PluginTest(unittest.TestCase):
             (5, "TokenError: ('EOF in multi-line statement', (5, 0))"),
             (3, 'File "<unknown>", line 3\n  if:\n    ^\nSyntaxError: invalid'),
             (None, 'something else'),
+            (None, '  File "errors.py", line 37, in Msg\n  x\n  ^\nIndexError: y'),
         ):
             line = PyYapf.parse_error_line(output.split('\n'))
             self.assertEqual(line, expected, output)
 
-    def test_unknown_encoding_uses_the_default(self):
-        for encoding in ('Undefined', None):
-            view = View(u"x = '\u6211'  \n", encoding=encoding)
-            view.run_command('yapf_document')
-            self.assertEqual(view.text, u"x = '\u6211'\n")
+    def test_every_kind_of_encoding(self):
+        # these are the names Sublime Text gives, not Python's
+        for encoding in (
+            'UTF-8 with BOM', 'UTF-16 LE', 'UTF-16 BE with BOM',
+            'Western (Windows 1252)', 'Western (ISO 8859-1)',
+            'Cyrillic (KOI8-R)', 'DOS (CP 437)', 'Undefined', None
+        ):
+            for use_stdin in (True, False):
+                self.configure(use_stdin=use_stdin)
+                view = View(u"x = '\xe9'  \n", encoding=encoding)
+                view.run_command('yapf_document')
+                self.assertEqual(view.status, {}, encoding)
+                self.assertEqual(view.text, u"x = '\xe9'\n", encoding)
 
-    def test_text_that_does_not_fit_the_encoding(self):
-        text = u"x = '\u6211'  \n"
-        view = View(text, encoding='ascii')
+    def test_coding_comment(self):
+        for coding, char in (
+            ('latin-1', u'\xe9'), ('cp1252', u'\u20ac'), ('gbk', u'\u6211'),
+            ('utf-8', u'\u6211')
+        ):
+            for use_stdin in (True, False):
+                if coding == 'gbk' and not use_stdin:
+                    continue  # YAPF 0.43 itself fails on such a file
+                self.configure(use_stdin=use_stdin)
+                start = u"#!/usr/bin/python\n# -*- coding: %s -*-\n" % coding
+                view = View(start + u"x = '%s'  \n" % char)
+                view.run_command('yapf_document')
+                self.assertEqual(view.status, {}, coding)
+                self.assertEqual(view.text, start + u"x = '%s'\n" % char)
+
+    def test_declared_encoding(self):
+        for expected, text in (
+            ('utf-8', ''),
+            ('utf-8', 'x = 1\n# coding: latin-1\n'),
+            ('iso8859-1', '\n# coding: latin-1\n'),
+            ('utf-8', '#\n#\n# coding: latin-1\n'),
+            ('utf-8', '# coding: no-such-encoding\n'),
+        ):
+            self.assertEqual(PyYapf.declared_encoding(text), expected, text)
+
+    def test_text_that_does_not_fit_the_coding_comment(self):
+        self.configure(use_stdin=False)
+        text = u"# coding: ascii\nx = '\u6211'  \n"
+        view = View(text)
         view.run_command('yapf_document')
         self.assertEqual(view.text, text)
         self.assertTrue('UnicodeEncodeError' in view.status[PyYapf.KEY])
@@ -493,7 +527,7 @@ class PluginTest(unittest.TestCase):
         output = Output()
         self.replace(sys, 'stdout', output)
         View('a=1\n').run_command('yapf_document')
-        for expected in ("Encoding is 'UTF-8'", 'Using custom style', 'Running'):
+        for expected in ('Passing text to YAPF as utf-8', 'Using custom style', 'Running'):
             self.assertTrue(expected in output.text, expected)
 
     def test_yapf_found_on_path_is_saved(self):
