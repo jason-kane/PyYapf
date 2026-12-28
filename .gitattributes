@@ -1,0 +1,4 @@
+# keep development files out of the Package Control download
+/tests export-ignore
+/.github export-ignore
+/.gitattributes export-ignore
